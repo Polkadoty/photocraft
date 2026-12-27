@@ -269,7 +269,7 @@ pub fn composite_over(surf: &mut Surface, src: &Surface, area: Rect, limit: Opti
         area,
         &Source::Surface(src),
         limit,
-        Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, threshold: false, mask_target: false },
+        Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, threshold: false, mask_target: false, opacity_steps: false },
     )
 }
 
@@ -284,7 +284,7 @@ pub(crate) fn composite_over_area_buffer(surf: &mut Surface, src: &Surface, area
         area,
         &Source::Pixels(area, px),
         limit,
-        Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, threshold: false, mask_target: false },
+        Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, threshold: false, mask_target: false, opacity_steps: false },
     )
 }
 
@@ -296,7 +296,7 @@ pub fn fill_color(surf: &mut Surface, area: Rect, color: [f32; 4], sel: Option<&
         area,
         &Source::Color(color),
         sel,
-        Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, threshold: false, mask_target: false },
+        Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, threshold: false, mask_target: false, opacity_steps: false },
     )
 }
 
@@ -323,7 +323,7 @@ pub fn blend_color_mask(
         area,
         &source,
         Some(coverage),
-        Blend { mode, opacity, keep_alpha: preserve_transparency, restore: false, threshold: false, mask_target: false },
+        Blend { mode, opacity, keep_alpha: preserve_transparency, restore: false, threshold: false, mask_target: false, opacity_steps: false },
     )
 }
 
@@ -342,6 +342,16 @@ pub struct Blend {
     /// The target is a mask or channel (Quick Mask, alpha channel, layer or filter mask), not layer
     /// pixels. Only there does an exact 8-bit half at 50 % coverage round down (#17486).
     pub mask_target: bool,
+    /// Fully selected pixels take the opacity rounded to a step of 1/255 (a 16- or 32-bit RGB
+    /// document's Quick Mask, #28218). Partly selected ones were not measured and take it exactly.
+    pub opacity_steps: bool,
+}
+
+impl Blend {
+    /// The opacity of a fully selected pixel.
+    fn full_opacity(&self) -> f32 {
+        if self.opacity_steps { (self.opacity * 255.0).round() / 255.0 } else { self.opacity }
+    }
 }
 
 /// `d` moved towards `c` by `k`, in premultiplied space (straight RGBA in and out).
@@ -670,6 +680,12 @@ impl<'a> Mask<'a> {
         let i = if bytes.len() == bpp { 0 } else { ((y - self.origin.y0) as usize * TILE_SIZE as usize + (x - self.origin.x0) as usize) * bpp };
         bytes.get(i..i + bpp).map_or(0.0, |px| photocraft_color::read_sample(px, self.fmt.sample, 0))
     }
+    /// The coverage at `x`, `y` times `opacity`; a fully selected pixel uses `full_opacity`
+    /// instead (the same product, so a coverage above 1.0 keeps scaling the opacity).
+    fn weight(&self, x: i32, y: i32, opacity: f32, full_opacity: f32) -> f32 {
+        let coverage = self.at(x, y);
+        if coverage >= 1.0 { coverage * full_opacity } else { coverage * opacity }
+    }
     /// Fully selected over `r`?
     pub fn full(&self, r: Rect) -> bool {
         (r.y0..r.y1).all(|y| (r.x0..r.x1).all(|x| self.at(x, y) >= 1.0))
@@ -682,7 +698,8 @@ impl<'a> Mask<'a> {
 
 /// Blend into one tile's encoded pixels (`bytes`, the tile at `origin`) over `tr`.
 pub fn blend_tile(bytes: &mut [u8], fmt: &photocraft_color::PixelFormat, origin: Rect, tr: Rect, source: &Source, mask: Option<&Mask>, b: Blend) {
-    let Blend { mode, opacity, keep_alpha, restore, threshold, mask_target } = b;
+    let Blend { mode, opacity, keep_alpha, restore, threshold, mask_target, .. } = b;
+    let full_opacity = b.full_opacity();
     let n = fmt.channels();
     let bpp = fmt.bytes_per_pixel();
     let blend = if mode == BlendMode::Dissolve { BlendMode::Normal } else { mode };
@@ -702,10 +719,11 @@ pub fn blend_tile(bytes: &mut [u8], fmt: &photocraft_color::PixelFormat, origin:
         }
         _ => None,
     };
+    let lab = LabMix::of(fmt, source, mode);
     for y in tr.y0..tr.y1 {
         let row = (y - origin.y0) as usize * TILE_SIZE as usize;
         for x in tr.x0..tr.x1 {
-            let mut k = mask.map_or(1.0, |m| m.at(x, y)) * opacity;
+            let mut k = mask.map_or(full_opacity, |m| m.weight(x, y, opacity, full_opacity));
             if threshold {
                 k = if k >= 0.5 { 1.0 } else { 0.0 };
             }
@@ -747,6 +765,12 @@ pub fn blend_tile(bytes: &mut [u8], fmt: &photocraft_color::PixelFormat, origin:
                     enc[4] = if keep_alpha { alpha } else { out_alpha };
                 }
                 photocraft_raster::encode_pixel(fmt, &enc[..n.min(8)], pb);
+                continue;
+            }
+            if let Some(lab) = &lab
+                && lab.mix(&mut px, (x, y), k, keep_alpha, restore)
+            {
+                photocraft_raster::encode_pixel(fmt, &px[..n.min(8)], pb);
                 continue;
             }
             let d = to_rgba(fmt, &px[..n.min(8)]);
@@ -792,6 +816,65 @@ pub fn blend_tile(bytes: &mut [u8], fmt: &photocraft_color::PixelFormat, origin:
     }
 }
 
+/// Normal mode in a Lab target: pixels mix on L, a and b, as the layers do (#27909).
+struct LabMix<'a> {
+    fmt: &'a photocraft_color::PixelFormat,
+    source: &'a Source<'a>,
+    /// The source's Lab samples when it is one opaque colour.
+    flat: Option<[f32; 8]>,
+}
+
+impl<'a> LabMix<'a> {
+    /// `None` for another colour model or blend mode.
+    fn of(fmt: &'a photocraft_color::PixelFormat, source: &'a Source<'a>, mode: BlendMode) -> Option<Self> {
+        if fmt.mode != ColorMode::Lab || mode != BlendMode::Normal {
+            return None;
+        }
+        let mut enc = [0.0f32; 8];
+        let flat = encode_color(fmt, source, &mut enc).map(|_| enc);
+        Some(LabMix { fmt, source, flat })
+    }
+
+    /// Mixes the source at `at` into the samples `px` at coverage `k`. `false`, with `px` untouched, when the mix has
+    /// no alpha ([`normal_mix`]).
+    fn mix(&self, px: &mut [f32; 8], at: (i32, i32), k: f32, keep_alpha: bool, restore: bool) -> bool {
+        let (lab, source_alpha) = match self.flat {
+            Some(lab) => (lab, 1.0),
+            None => {
+                let c = self.source.at(at.0, at.1);
+                let mut lab = [0.0f32; 8];
+                from_rgba_into(self.fmt, c, &mut lab);
+                (lab, c[3])
+            }
+        };
+        let alpha = if self.fmt.alpha { px[3] } else { 1.0 };
+        let Some((weight, out_alpha)) = normal_mix(alpha, source_alpha, k, keep_alpha || !self.fmt.alpha, restore) else {
+            return false;
+        };
+        for (d, s) in px.iter_mut().zip(lab).take(3) {
+            *d = *d * (1.0 - weight) + s * weight;
+        }
+        if self.fmt.alpha {
+            px[3] = out_alpha;
+        }
+        true
+    }
+}
+
+/// The source's share of a Normal mix's colour, and the mix's alpha: a source of `source_alpha` at coverage `k` over
+/// a pixel of `alpha`. `keep` leaves the alpha (source atop) and `restore` moves the pixel towards the source,
+/// transparency included ([`lerp`]). `None` when the mix has no alpha, so no colour either: the caller's RGB path
+/// clears it, also under a kept alpha.
+fn normal_mix(alpha: f32, source_alpha: f32, k: f32, keep: bool, restore: bool) -> Option<(f32, f32)> {
+    let painted = source_alpha * k;
+    let mixed = if restore { alpha * (1.0 - k) + painted } else { painted + alpha * (1.0 - painted) };
+    if mixed <= 0.0 {
+        return None;
+    }
+    let weight = if keep && !restore { painted } else { painted / mixed };
+    Some((weight, if keep { alpha } else { mixed }))
+}
+
 /// `v` (0..1) on the 8-bit grid with an exact half rounded down (within float noise: the blend's
 /// rounding error is a few 1e-5 of a level, far under the 5e-4 a near-half colour can sit above one).
 fn half_down_u8(v: f32) -> f32 {
@@ -803,3 +886,7 @@ const HALF_NOISE: f32 = 1e-4;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "fill_quick_mask_opacity_steps_tests.rs"]
+mod fill_quick_mask_opacity_steps_tests;
