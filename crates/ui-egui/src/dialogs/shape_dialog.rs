@@ -42,7 +42,7 @@ pub(crate) fn open(app: &mut PhotocraftApp, kind: ShapeKind, at: Point) -> Optio
         options = options.recalled().zero_width();
     }
     let dialog = if kind == ShapeKind::Polygon { polygon_dialog(app, options) } else { CreateShapeDialog::new(options) };
-    // Create Ellipse's range alert carries the dialog's own title, "Create Ellipse", as the reference's does (#13230).
+    // Create Ellipse's size alerts carry the dialog's own title, "Create Ellipse", as the reference's do (#13230, #33982).
     // The other kinds' alerts weren't measured and keep the app's name.
     let dialog = if kind == ShapeKind::Ellipse { dialog } else { dialog.alert_title(tl!("PhotoCraft")) };
     Some(app.framework.dialogs.open(dialog))
@@ -103,11 +103,16 @@ fn polygon_size(app: &PhotocraftApp) -> Option<(f64, f64)> {
 
 /// The exact strokeless bounds of the stored cubic segments, not their control hull.
 fn polygon_outline_size(path: &photocraft_doc::Path) -> Option<(f64, f64)> {
-    use craft::behavior::kurbo::{CubicBez, Rect, Shape};
-
     if path.inverted {
         return None;
     }
+    outline_box(path).map(|rect| (rect.width(), rect.height()))
+}
+
+/// The box of the path's cubic segments, not of their control points; `None` with no segment or one that is not finite.
+pub(crate) fn outline_box(path: &photocraft_doc::Path) -> Option<craft::behavior::kurbo::Rect> {
+    use craft::behavior::kurbo::{CubicBez, Rect, Shape};
+
     let mut bounds: Option<Rect> = None;
     for [a, b, c, d] in path.subpaths.iter().flat_map(photocraft_doc::Subpath::segments) {
         if [a, b, c, d].iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
@@ -120,7 +125,7 @@ fn polygon_outline_size(path: &photocraft_doc::Path) -> Option<(f64, f64)> {
         }
         bounds = Some(bounds.map_or(segment, |bounds| bounds.union(segment)));
     }
-    bounds.map(|rect| (rect.width(), rect.height()))
+    bounds
 }
 
 /// Create Triangle opens on the active triangle's outline dimensions or the standard size (#13357).
@@ -182,8 +187,8 @@ pub(crate) fn click_inside_active_ellipse(app: &PhotocraftApp, kind: ShapeKind, 
     dx.hypot(dy) <= 1.0
 }
 
-/// Opens the alert of a size typed past its range, once, then draws the shape of a Create Shape dialog that
-/// finished OK this pass.
+/// Opens the alert of a size typed past its range or of text that is no number, once, then draws the shape of a
+/// Create Shape dialog that finished OK this pass.
 pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
     if let Some(alert) = app.framework.dialogs.get_mut::<CreateShapeDialog>().and_then(CreateShapeDialog::take_range_alert) {
         let _ = super::alerts::show(app, alert);
