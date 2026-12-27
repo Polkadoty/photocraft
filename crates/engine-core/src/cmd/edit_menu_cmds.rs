@@ -457,7 +457,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Define Custom Shape…",
             ["Edit"],
             None,
-            r##"{"name":text,"path":"work|<saved path name>"?}"##,
+            r##"{"name":text,"path":"work|layer|<saved path name>"?}"##,
             can_define_shape,
             define_custom_shape
         ),
@@ -551,3 +551,7 @@ mod find_replace_document_tests;
 #[cfg(test)]
 #[path = "edit_menu_cmds/caf_availability_tests.rs"]
 mod caf_availability_tests;
+
+#[cfg(test)]
+#[path = "edit_menu_cmds/fade_smart_filter_tests.rs"]
+mod fade_smart_filter_tests;
