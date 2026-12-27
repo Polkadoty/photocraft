@@ -159,10 +159,12 @@ fn in_non_linear_history_one_undo_of_the_delete_leaves_the_style_deleted_and_kee
     assert!(entries(&s).len() > rows.len());
     assert!(s.redo());
     assert_eq!(s.active().unwrap().doc.as_ref(), deleted.as_ref());
-    // The delete's state is the only one with its name: the added state is named like the one it was made from.
+    // Applying a style is named like the delete, so the state the delete was made from has that name too, and the added
+    // state is named like it. The delete adds those two and nothing else with that name.
     let names = entries(&s);
+    let named = |names: &[String]| names.iter().filter(|name| *name == "Apply named Paragraph Style").count();
     assert_eq!(names.last().map(String::as_str), Some("Apply named Paragraph Style"));
-    assert_eq!(names.iter().filter(|name| *name == "Apply named Paragraph Style").count(), 1, "{names:?}");
+    assert_eq!(named(&names), named(&rows) + 2, "{names:?}");
 }
 
 /// The added state is named after the state the delete was made from also when the limit dropped that state.
@@ -254,7 +256,7 @@ fn taking_back_the_delete_in_non_linear_history_leaves_the_list_as_it_was() {
 fn taking_back_the_delete_gives_every_state_that_shared_the_document_its_own_back() {
     let (mut s, _, style) = session();
     // A Color Sampler step is a state of its own that leaves the document, which an earlier state also holds, as it is.
-    s.edit_color_samplers("Add Color Sampler", vec![[1.0, 1.0]]).unwrap();
+    s.edit_color_samplers("Add Color Sampler", vec![[1.0, 1.0]], None).unwrap();
     s.execute("type.paragraphStyle.delete", json!({"id": style})).unwrap();
     assert!(s.rollback());
     assert!(listed(&s, style));
@@ -267,7 +269,7 @@ fn taking_back_the_delete_gives_every_state_that_shared_the_document_its_own_bac
 fn a_style_load_between_a_delete_and_its_rollback_stays_in_the_states_it_gives_back() {
     let (mut s, _, style) = session();
     s.execute("type.characterStyle.new", json!({"name": "Seed", "attrs": {"size": 20}, "fromSelection": false})).unwrap();
-    s.edit_color_samplers("Add Color Sampler", vec![[1.0, 1.0]]).unwrap();
+    s.edit_color_samplers("Add Color Sampler", vec![[1.0, 1.0]], None).unwrap();
     s.execute("type.paragraphStyle.delete", json!({"id": style})).unwrap();
     let mut loaded = s.active().unwrap().doc.text_styles.character[0].clone();
     loaded.name = "Loaded".into();
