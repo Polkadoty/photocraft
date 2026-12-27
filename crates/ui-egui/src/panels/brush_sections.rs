@@ -20,11 +20,14 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::presets::{PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{FacePaint, IconSpec};
+use craft::ui::runtime::derived::derived;
 use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::style::{StyleCx, TypeRole};
 use craft::ui::text::{NumberField, RangeAlert};
+use craft::ui::tile_grid::CaptionPlace;
 use egui::Ui;
 use photocraft_engine::BrushSettings;
+use photocraft_engine::brush_defs::MIN_BRUSH_SIZE;
 use photocraft_engine::brush_key_cmds::panel_layout;
 use photocraft_engine::paint::{self, BrushPreset, Control, Dynamic, MAX_BRUSH_SIZE, MaskMode, Pattern, PatternStyle, TipShape};
 
@@ -70,15 +73,22 @@ const PATTERNS: [(PatternStyle, &str); 5] = [
     (PatternStyle::Wash, "Wash"),
 ];
 
+/// The tip grids' thumbnail size, as a factor of the grid's large thumbnail (48 pt): 32 pt.
+const TIP_ZOOM: f64 = 2.0 / 3.0;
+/// The rows of tips a grid keeps in a panel too short for its page, which then scrolls.
+const LEAST_TIP_ROWS: u16 = 2;
 /// The Control row of Roundness Jitter, whose Minimum row opens no range alert.
 const ROUNDNESS_CONTROL: &str = "brush-round-ctl";
-/// The tip grids' height before they scroll.
-const GRID_HEIGHT: f32 = 104.0;
-/// The longest side of a tile made from a library pattern.
-const LIBRARY_TILE_SIDE: u32 = 256;
 
 /// Accessible name for the warning icon, without adding hover text.
 const PRESSURE_OVERRIDE_LABEL: &str = "Controlled by the options bar pressure toggle";
+/// Accessible name of the same icon while the control waits for a pen that is not there.
+const NO_PEN_LABEL: &str = "Pen Pressure needs a pen; none has been used yet";
+
+/// The warning icon left of a Control row, named `label`.
+fn control_warning(ui: &mut Ui, label: &str) {
+    Icon::new(IconSpec::svg(IconId::new("warning"))).tone(Tone::Warn).label(label.to_owned()).show(ui);
+}
 
 /// What a pane reports for its pass.
 #[derive(Debug, Default)]
@@ -265,7 +275,7 @@ fn dual_tip(b: &BrushSettings) -> Option<Tip<'_>> {
 
 /// `tip` as the brush's own tip can have it: a Dual Brush tip can be smaller than the least size the brush accepts.
 fn as_primary_tip((shape, size, hardness, angle, roundness, spacing): Tip<'_>) -> Tip<'_> {
-    (shape, size.max(photocraft_engine::brush_defs::MIN_BRUSH_SIZE), hardness, angle, roundness, spacing)
+    (shape, size.max(MIN_BRUSH_SIZE), hardness, angle, roundness, spacing)
 }
 
 /// The numbers that tell two tips apart. Hardness applies to a computed round tip only, so sampled tips leave it out.
@@ -333,6 +343,19 @@ fn tip_entries(presets: &[BrushPreset]) -> Vec<TipKey> {
     entries
 }
 
+/// The entry of `keys` that is the tip of `brush` now, whichever preset it was picked from (#28354); `None` when the
+/// tip was changed into one no entry has. A resized bitmap tip without an entry of its own stays with the `current`
+/// preset's.
+fn brush_entry(keys: &[TipKey], presets: &[BrushPreset], brush: &BrushSettings, current: Option<&BrushPreset>) -> Option<TipKey> {
+    let entry = |tip: Tip<'_>| keys.iter().copied().find(|key| key.tip_in(presets).is_some_and(|other| same_entry(other, tip)));
+    let tip = main_tip(brush);
+    entry(tip).or_else(|| {
+        let picked = main_tip(&current?.brush);
+        let resized = (picked.0, tip.1, picked.2, picked.3, picked.4, picked.5);
+        (!matches!(tip.0, TipShape::Round) && same_entry(resized, tip)).then(|| entry(picked)).flatten()
+    })
+}
+
 /// The name of a sampled Dual Brush tip. The settings keep none, so it goes by a preset's tip with the same bitmap.
 fn sampled_name<'a>(presets: &'a [BrushPreset], shape: &TipShape) -> Option<&'a String> {
     // A preset can keep a sampled tip with a blank name; it names nothing, so a later preset's name is looked for.
@@ -354,19 +377,23 @@ fn dual_tip_name(presets: &[BrushPreset], (shape, _, hardness, _, roundness, _):
     .to_owned()
 }
 
-/// The tip grids' rows: [`tip_entries`] without groups, each showing its tip and size. The flag draws the tips as the
-/// Pencil stamps them (#28356).
+/// The tip grids' rows: [`tip_entries`] without groups, each showing its tip over the size number alone. A tip's name is
+/// the tooltip, and its accessible name says both. The flag draws the tips as the Pencil stamps them (#28356).
 fn tip_rows(&(presets, pencil): &(&Tracked<Arc<Vec<BrushPreset>>>, bool), env: &Env) -> Vec<PresetRow<TipKey>> {
-    let parts = BrushCardParts::ALL.set(BrushCardPart::Name, false).set(BrushCardPart::Stroke, false);
+    // The grid shows no stroke.
+    let parts = BrushCardParts::ALL.set(BrushCardPart::Stroke, false);
     let presets = presets.as_slice();
     let row = |key: TipKey| {
         let tip = key.tip_in(presets)?;
         let (shape, size, hardness, angle, roundness, _) = tip;
         let name = if key.dual { dual_tip_name(presets, tip) } else { preset_label(presets.get(key.preset)?).to_owned() };
         let face = if pencil { pencil_tip_paint(shape, (angle, roundness)) } else { tip_paint(shape, (hardness, angle, roundness)) };
-        // The grid shows no stroke.
         let paint = BrushRowPaint::new(face, FacePaint::new(0_u64, |_, _| {}));
-        Some(brush_row(key, name, 0, f64::from(size), parts, env, &paint))
+        let mut row = brush_row(key, name, 0, f64::from(size), parts, env, &paint);
+        let shown = env.format().integer(f64::from(size).round() as u64);
+        row.tooltip = Some(std::mem::replace(&mut row.label, shown));
+        row.caption = None;
+        Some(row)
     };
     tip_entries(presets).into_iter().filter_map(row).collect()
 }
@@ -386,6 +413,8 @@ struct Pane<'a> {
     out: SectionOut,
     pressure_size: bool,
     pressure_opacity: bool,
+    /// Brush Pose gives a mouse stroke its pressure, so a Pen Pressure control works without a pen.
+    pose_pressure: bool,
     /// The Eraser's Block mode erases a fixed square and a `blank` page's tool uses no settings: the tip's Size and
     /// Spacing do not apply and show no value.
     no_tip: bool,
@@ -467,49 +496,53 @@ impl Pane<'_> {
         });
     }
 
-    /// The tip grid: every tip the presets use, once, as a locked grid. The entry of the brush in `highlight` shows as
-    /// picked. Returns the clicked entry. With `right_click_picks` a right-click picks the tip as a left click does and
-    /// there is no menu (#27464). With `pencil` the tips are drawn as the Pencil stamps them.
-    fn tip_grid(&mut self, ui: &mut Ui, id: &'static str, highlight: Option<&BrushSettings>, right_click_picks: bool, pencil: bool) -> Option<TipKey> {
+    /// The tip grid: every tip the presets use, once, as a locked grid. With `frame`, the brush's own entry shows as
+    /// picked ([`brush_entry`]). Returns the clicked entry. With `right_click_picks` a right-click picks the tip as a left
+    /// click does and there is no menu (#27464). With `pencil` the tips are drawn as the Pencil stamps them (#28356).
+    fn tip_grid(&mut self, ui: &mut Ui, id: &'static str, frame: bool, right_click_picks: bool, pencil: bool) -> Option<TipKey> {
         let tools = &self.app.session.tools;
         let source = PresetSource::new((&tools.presets, pencil), PresetFns::new(tip_rows));
         let picked_id = picked_dual_id(self.app.ui.tool);
-        let selected = highlight.and_then(|b| {
-            let rows = source.rows(ui.ctx(), &Env::of(ui));
-            let entry = |dual: bool, matches: &dyn Fn(Tip<'_>) -> bool| {
-                rows.iter().map(|row| row.key).find(|key| key.dual == dual && key.tip_in(&tools.presets).is_some_and(matches))
-            };
-            let brush = main_tip(b);
+        let selected = frame.then(|| {
+            // The clicked Dual Brush entry, until the brush, the library or the current preset is another: the brush got
+            // its tip at the least size, so it alone cannot tell which entry was clicked.
             let current = current_key(tools);
-            // The clicked Dual Brush entry, until the brush, the library or the current preset is another.
             let picked = ui.data(|data| data.get_temp::<PickedDual>(picked_id)).and_then(|picked| {
                 let tip = picked.key.tip_in(&tools.presets)?;
-                let holds = picked.library == tools.presets.revision() && picked.current == current && same_entry(as_primary_tip(tip), brush);
+                let holds = picked.library == tools.presets.revision() && picked.current == current && same_entry(as_primary_tip(tip), main_tip(&tools.brush));
                 holds.then_some(picked.key)
             });
             if picked.is_none() {
                 ui.data_mut(|data| data.remove::<PickedDual>(picked_id));
             }
-            let own = current.as_ref().and_then(|key| key.preset_in(&tools.presets)).map(|p| main_tip(&p.brush));
-            let own_entry = own.and_then(|own| entry(false, &|tip| same_entry(tip, own)));
-            // A Dual Brush tip belongs to no preset that could be current, so it is found by the brush: at its own size,
-            // or else at the least size, where the current preset's own tip comes before it.
-            picked
-                .or_else(|| entry(true, &|tip| same_entry(tip, brush)))
-                .or_else(|| own_entry.filter(|_| own.is_some_and(|own| same_entry(own, brush))))
-                .or_else(|| entry(true, &|tip| same_entry(as_primary_tip(tip), brush)))
-                .or(own_entry)
+            // Kept while the brush and the presets are unchanged: comparing bitmap tips can mean hashing a large one.
+            let facts = (&tools.presets, &tools.brush, current);
+            picked.or_else(|| {
+                *derived(ui.ctx(), egui::Id::unique((id, "frame")), &facts, || {
+                    let rows = source.rows(ui.ctx(), &Env::of(ui));
+                    let keys: Vec<TipKey> = rows.iter().map(|row| row.key).collect();
+                    let current = facts.2.as_ref().and_then(|key| key.preset_in(&tools.presets));
+                    // Else a Dual Brush tip below the least size, which the brush has at that size.
+                    brush_entry(&keys, &tools.presets, &tools.brush, current).or_else(|| {
+                        let brush = main_tip(&tools.brush);
+                        let loaded = |key: &&TipKey| key.dual && key.tip_in(&tools.presets).is_some_and(|tip| same_entry(as_primary_tip(tip), brush));
+                        keys.iter().find(loaded).copied()
+                    })
+                })
+            })
         });
         let mut state = PresetState::<TipKey>::new();
+        state.zoom = TIP_ZOOM;
         let mut browser = PresetBrowser::new(tl!("Brush tips"), Bind::bound(&mut state), &source)
             .browser_id(egui::Id::unique(id))
             .view_lock(PresetView::Grid)
             .toolbar(false)
-            .room_height(GRID_HEIGHT);
+            .caption_place(CaptionPlace::Below)
+            .min_rows(LEAST_TIP_ROWS);
         if right_click_picks {
             browser = browser.row_menu(PresetRowMenu::Off).secondary_picks(true);
         }
-        if let Some(key) = selected {
+        if let Some(key) = selected.flatten() {
             browser = browser.selection(Bind::given(Selection::single(key)));
         }
         browser.show(ui).events.into_iter().find_map(|event| match event {
@@ -572,6 +605,8 @@ impl Pane<'_> {
                 }
             })
             .collect();
+        // Without a pen Size Jitter's Pen Pressure has no effect (#27466). The other rows were not measured.
+        let needs_pen = id == "brush-size-ctl" && d.control == Control::PenPressure && !self.pose_pressure && !self.app.stylus.pen_seen();
         let open = self.app.ui.brush_curves_open.contains(id);
         let shaped = !d.curve.is_linear();
         let mut steps = f64::from(d.fade_steps);
@@ -580,7 +615,7 @@ impl Pane<'_> {
         let mut curve_toggled = false;
         if pressure_override {
             Row::new().show(ui, |ui, _| {
-                Icon::new(IconSpec::svg(IconId::new("warning"))).tone(Tone::Warn).label(tl!(PRESSURE_OVERRIDE_LABEL).to_owned()).show(ui);
+                control_warning(ui, tl!(PRESSURE_OVERRIDE_LABEL));
                 Field::new(tl!("Control").to_owned()).show(ui, |ui, _| {
                     Row::new().show(ui, |ui, _| {
                         let entries = [Entry::new(Control::PenPressure, tl!("Pen Pressure").to_owned())];
@@ -623,16 +658,32 @@ impl Pane<'_> {
                 });
             });
         } else {
-            let mut row = DynamicControlRow::new(&controls, Bind::bound(&mut d.control), Bind::bound(&mut steps)).curve(open, shaped);
-            if preserve_rotation_curve {
-                row = row.curve_for_unoffered(Control::Rotation);
+            let mut control = |ui: &mut Ui| {
+                let mut row = DynamicControlRow::new(&controls, Bind::bound(&mut d.control), Bind::bound(&mut steps)).curve(open, shaped);
+                if preserve_rotation_curve {
+                    row = row.curve_for_unoffered(Control::Rotation);
+                }
+                row.show(ui)
+            };
+            let result = if id == "brush-size-ctl" {
+                // The control keeps its own salted place, so the field keeps the focus as the icon comes and goes.
+                let shown = Row::new().show(ui, |ui, _| {
+                    if needs_pen {
+                        control_warning(ui, tl!(NO_PEN_LABEL));
+                    }
+                    Row::new().id_salt("control").show(ui, |ui, _| control(ui)).inner
+                });
+                shown.inner.flatten()
+            } else {
+                Some(control(ui))
+            };
+            if let Some(result) = result {
+                self.out.held(result.steps_out_of_range);
+                if self.out.note_events(&result.steps) {
+                    d.fade_steps = steps.round().clamp(1.0, 9999.0) as u32;
+                }
+                curve_toggled = result.curve_toggled;
             }
-            let result = row.show(ui);
-            self.out.held(result.steps_out_of_range);
-            if self.out.note_events(&result.steps) {
-                d.fade_steps = steps.round().clamp(1.0, 9999.0) as u32;
-            }
-            curve_toggled = result.curve_toggled;
         }
         let open = if curve_toggled {
             if !self.app.ui.brush_curves_open.remove(id) {
@@ -701,7 +752,7 @@ impl Pane<'_> {
     /// mark it current, unless the current preset has the tip too; the fields are also copied into the working brush so
     /// this frame's controls start from them.
     fn tip_shape(&mut self, ui: &mut Ui, b: &mut BrushSettings, d: &BrushSettings, tool: Tool) {
-        let clicked = self.tip_grid(ui, "brush-tip-grid", Some(b), true, tool == Tool::Pencil);
+        let clicked = self.tip_grid(ui, "brush-tip-grid", true, true, tool == Tool::Pencil);
         let tools = &self.app.session.tools;
         if let Some(key) = clicked
             && let Some(tip) = key.tip_in(&tools.presets)
@@ -778,9 +829,9 @@ impl Pane<'_> {
     fn texture_pattern(&mut self, ui: &mut Ui, tx: &mut paint::Texture) {
         let selected = tx.pattern_id.clone().unwrap_or_default();
         if let Some(id) = pattern_picker(self.app, ui, &selected)
-            && let Some(tile) = self.app.session.patterns.items.iter().find(|p| p.id == id).map(library_tile)
+            && let Some(picked) = self.app.session.patterns.items.iter().find(|p| p.id == id)
         {
-            tx.pattern = Pattern::Tile(tile);
+            tx.pattern = Pattern::Tile(photocraft_engine::pattern_cmds::library_brush_tile(&self.app.session, picked));
             tx.pattern_id = Some(id);
         }
     }
@@ -834,7 +885,9 @@ impl Pane<'_> {
         self.field(ui, tl!("Depth"), &mut tx.depth, dd.depth, AMOUNT, true);
         let each = tx.each_tip;
         Stack::new().enabled(each).show(ui, |ui, _| {
-            self.field(ui, tl!("Minimum Depth"), &mut tx.depth_jitter.minimum, dd.depth_jitter.minimum, AMOUNT, true);
+            // Greyed while neither the jitter nor a control varies the depth (#27447).
+            let varies = tx.depth_jitter.jitter > 0.0 || tx.depth_jitter.control != Control::Off;
+            self.field(ui, tl!("Minimum Depth"), &mut tx.depth_jitter.minimum, dd.depth_jitter.minimum, AMOUNT, varies);
             self.field(ui, tl!("Depth Jitter"), &mut tx.depth_jitter.jitter, dd.depth_jitter.jitter, AMOUNT, true);
             self.control_row(ui, "brush-depth-ctl", &mut tx.depth_jitter, false);
         });
@@ -847,7 +900,7 @@ impl Pane<'_> {
         // The dual tip is a sub-setting, not a selection: no persistent highlight (a look-alike match would highlight
         // an arbitrary duplicate).
         // Its right-click is not measured in the reference and keeps the menu.
-        if let Some(key) = self.tip_grid(ui, "brush-dual-grid", None, false, false)
+        if let Some(key) = self.tip_grid(ui, "brush-dual-grid", false, false, false)
             && let Some((tip, size, hardness, angle, roundness, spacing)) = key.tip_in(&self.app.session.tools.presets)
         {
             (db.tip, db.size, db.hardness, db.angle, db.roundness, db.spacing) = (tip.clone(), size, hardness, angle, roundness, spacing);
@@ -922,21 +975,6 @@ impl Pane<'_> {
     }
 }
 
-/// A grayscale tile of the library pattern `p` for the brush's texture: luminance, sampled so the longer side is at
-/// most `LIBRARY_TILE_SIDE` (a pattern file can declare a padded source of any size).
-fn library_tile(p: &photocraft_doc::Pattern) -> paint::tile::GrayTile {
-    let (w, h) = (p.width.max(1), p.height.max(1));
-    let format = p.surface.format();
-    let step = (w.max(h) as f32 / LIBRARY_TILE_SIDE as f32).max(1.0);
-    let (tw, th) = (((w as f32 / step) as u32).max(1), ((h as f32 / step) as u32).max(1));
-    paint::tile::GrayTile::from_fn(tw, th, |x, y| {
-        let (sx, sy) = (((x as f32 * step) as u32).min(w - 1), ((y as f32 * step) as u32).min(h - 1));
-        let px = p.surface.read_region(photocraft_geom::Rect::from_xywh(sx as i32, sy as i32, 1, 1));
-        let [r, g, b, _] = photocraft_raster::to_rgba(&format, &px);
-        0.2126 * r + 0.7152 * g + 0.0722 * b
-    })
-}
-
 /// Whether the options bar pressure toggles take over the Control rows of `tool` (#17767, #25342).
 pub(super) fn pressure_toggles_shown(tool: Tool) -> bool {
     matches!(tool, Tool::Pencil | Tool::Brush)
@@ -950,11 +988,15 @@ pub(crate) fn section_body(app: &mut PhotocraftApp, ui: &mut Ui, b: &mut BrushSe
     let defaults = BrushSettings::default();
     let blank = super::brush_panel::no_brush_settings(tool) && !ui.is_enabled();
     let no_tip = blank || eraser_ui::block_mode(app, tool);
+    // A mouse point counts as a full-pressure reading, which the pose replaces only with its Override box on; with Use
+    // Tablet Pressure off no point has a reading, and the pose always supplies it (`paint::apply_pose`).
+    let pose_pressure = b.pose.enabled && (b.pose.override_pressure || !app.session.prefs().tools.use_tablet_pressure);
     let mut pane = Pane {
         app,
         out: SectionOut::default(),
         pressure_size: pressure_toggles_shown(tool) && b.pressure_size,
         pressure_opacity: pressure_toggles_shown(tool) && b.pressure_opacity,
+        pose_pressure,
         no_tip,
         blank,
     };
@@ -991,6 +1033,10 @@ mod brush_settings_size_control_list_tests;
 mod brush_control_pressure_lock_tests;
 
 #[cfg(test)]
+#[path = "brush_settings_pen_warning_tests.rs"]
+mod brush_settings_pen_warning_tests;
+
+#[cfg(test)]
 #[path = "brush_settings_field_ranges_tests.rs"]
 mod brush_settings_field_ranges_tests;
 
@@ -1005,6 +1051,10 @@ mod brush_sections_sampled_hardness_tests;
 #[cfg(test)]
 #[path = "brush_settings_tip_grid_entries_tests.rs"]
 mod brush_settings_tip_grid_entries_tests;
+
+#[cfg(test)]
+#[path = "brush_settings_tip_frame_tests.rs"]
+mod brush_settings_tip_frame_tests;
 
 #[cfg(test)]
 #[path = "brush_settings_spacing_off_tests.rs"]
