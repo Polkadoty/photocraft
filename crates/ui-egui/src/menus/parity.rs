@@ -33,6 +33,7 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("type.languageOptions.leftToRightCharacterDirection", "no", "engine-gap", "no character direction setting yet; the row is greyed (#12039)"),
     ("type.languageOptions.rightToLeftCharacterDirection", "no", "engine-gap", "no character direction setting yet; the row is greyed (#12039)"),
     ("edit.transform.toggleWarpGuides", "no", "window", "switches the guide lines the open Warp grid draws"),
+    ("plugin.manage", "no", "window", "lists the installed plug-ins in a window; plugin.list and plugin.remove do the same without it"),
     ("edit.generativeFill", "no", "engine-gap", "no AI Fill command yet; the rows are greyed (#41)"),
 ];
 
@@ -113,7 +114,7 @@ impl HeadlessCounts {
 }
 
 /// Minimum number of live catalog items. Raise it when parity grows; never lower it.
-pub const FLOOR: usize = 663;
+pub const FLOOR: usize = 717;
 
 /// One top-level menu's coverage.
 #[derive(Clone, Debug, serde::Serialize)]
