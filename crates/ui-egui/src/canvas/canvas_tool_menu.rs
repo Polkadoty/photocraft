@@ -340,9 +340,9 @@ pub const EDIT_CLEAR: &str = "edit.clear";
 /// under the selection, live for a selection within one line (#19579).
 pub const SHOW_ALTERNATES: &str = "type.showAlternatesForSelection";
 
-/// The type edit menu's Paste Text Attributes row: applies copied character attributes to the
+/// Paste Text Attributes, in the type edit menu and in Edit › Paste Special: applies copied character attributes to the
 /// selected characters (#19578) and the copied paragraph's to their paragraphs, or to the caret's (#28246), without
-/// changing the text.
+/// changing the text. At a caret the copied character attributes wait for the characters typed next (#28247).
 pub const PASTE_TEXT_ATTRIBUTES: &str = "type.pasteTextAttributes";
 
 /// The right-click menu while a Type Mask tool edits its mask text (#12084): the type edit rows
@@ -1866,6 +1866,12 @@ fn run_point(app: &mut PhotocraftApp, menu: &CanvasToolMenu) -> Result<(), Strin
     let Some((command, params, _)) = &menu.point else { return Ok(()) };
     let adds_to = if command == POINT_ADD { direct_menu_selection(app, menu) } else { None };
     let result = app.run(command, params.clone())?;
+    // The anchor just added shows, also on a shape layer that showed only its outline (#33484).
+    if command == POINT_ADD
+        && let Some(layer) = params.get("layer").and_then(Value::as_u64)
+    {
+        crate::direct_select::mark_shape_drawn(app, layer);
+    }
     let index = |key: &str| result.get("anchor")?.get(key)?.as_u64().and_then(|i| usize::try_from(i).ok());
     if let (Some((target, _)), Some(subpath), Some(knot)) = (adds_to, index("subpath"), index("knot")) {
         select_right_clicked_anchor(app, target, [subpath, knot]);
@@ -2487,9 +2493,8 @@ pub fn entry_enabled(app: &PhotocraftApp, menu: &CanvasToolMenu, command: &str) 
                 SPELLING_NONE => false,
                 c if is_spelling(menu, c) => app.ui.text_edit.is_some(),
                 FAUX_BOLD | FAUX_ITALIC => app.ui.text_edit.is_some(),
-                // #19578: Paste Text Attributes is enabled when the clipboard holds text, also with
-                // only a caret; greyed with an empty clipboard.
-                PASTE_TEXT_ATTRIBUTES if listed(menu, PASTE_TEXT_ATTRIBUTES) => crate::type_tool::insertion_style::paste_attributes_enabled(app),
+                // #19578: enabled when the clipboard holds text, also with only a caret; greyed with an empty clipboard.
+                PASTE_TEXT_ATTRIBUTES if listed(menu, PASTE_TEXT_ATTRIBUTES) => paste_text_attributes_enabled(app),
                 // #19575: Clear deletes the selected characters; with only a caret it greys.
                 EDIT_CLEAR if listed(menu, EDIT_CLEAR) => crate::type_tool::selected_range(app).is_some(),
                 // #19579: live for selected characters within one line; greyed at a caret or over several lines.
@@ -3153,20 +3158,32 @@ fn choose_type(app: &mut PhotocraftApp, ctx: &Context, command: &str, editing: b
         PASTE_TEXT_ATTRIBUTES if editing => {
             let mut p = crate::type_tool::formatting_params(app).ok_or("No type to format")?;
             // Text without attributes (#28245) changes nothing, the edit's history name included. A bare caret takes
-            // the copied paragraph's attributes for its paragraph (#28246), and no character's.
+            // the copied paragraph's attributes for its paragraph (#28246), and the characters typed next the style.
             let Some((style, paragraph)) = crate::type_tool::insertion_style::copied_attributes(app)? else { return Ok(()) };
             if let Some([start, end]) = crate::type_tool::selected_range(app) {
                 p["range"] = json!([start, end]);
                 p["style"] = pasted_char_style_json(&style);
+                if let Some(paragraph) = &paragraph {
+                    p["paragraph"] = photocraft_engine::type_cmds::pasted_paragraph(paragraph);
+                }
+                crate::type_tool::insertion_style::run_keeping_caret_style(app, PASTE_TEXT_ATTRIBUTES, p)?;
             } else {
-                let Some(_) = paragraph else { return Ok(()) };
-                let caret = app.ui.text_edit.as_ref().map_or(0, |e| e.caret);
-                p["range"] = json!([caret, caret]);
+                // The copied paragraph's attributes go to the caret's paragraph (#28246).
+                let mut changed = false;
+                if let Some(paragraph) = &paragraph {
+                    changed = true;
+                    let caret = app.ui.text_edit.as_ref().map_or(0, |e| e.caret);
+                    p["range"] = json!([caret, caret]);
+                    p["paragraph"] = photocraft_engine::type_cmds::pasted_paragraph(paragraph);
+                    crate::type_tool::insertion_style::run_keeping_caret_style(app, PASTE_TEXT_ATTRIBUTES, p)?;
+                }
+                // #28247: the copied style waits for the characters typed next; no existing character changes.
+                changed |= crate::type_tool::insertion_style::paste_attributes_at_caret(app)?;
+                if !changed {
+                    // Nothing in the document changed: no history step to name.
+                    return Ok(());
+                }
             }
-            if let Some(paragraph) = &paragraph {
-                p["paragraph"] = photocraft_engine::type_cmds::pasted_paragraph(paragraph);
-            }
-            crate::type_tool::insertion_style::run_keeping_caret_style(app, PASTE_TEXT_ATTRIBUTES, p)?;
         }
         // #19575: Clear deletes the selected characters as the Delete key does; the edit stays live.
         EDIT_CLEAR if app.ui.text_edit.is_some() => clear_selected_text(app)?,
@@ -3193,6 +3210,22 @@ fn choose_type(app: &mut PhotocraftApp, ctx: &Context, command: &str, editing: b
         crate::type_tool::insertion_style::name_attributes_paste(app);
     }
     Ok(())
+}
+
+/// Whether Paste Text Attributes may run, for its right-click row and its Edit › Paste Special row (#29697). Not while a
+/// type mask is edited, whose right-click menu has no such row, nor while a job holds the document.
+pub(crate) fn paste_text_attributes_enabled(app: &PhotocraftApp) -> bool {
+    crate::type_tool::active_edit(app).is_some_and(|ed| !ed.mask)
+        && crate::type_tool::insertion_style::paste_attributes_enabled(app)
+        && app.session.is_enabled(PASTE_TEXT_ATTRIBUTES)
+}
+
+/// Paste Text Attributes from Edit › Paste Special: what the right-click row does (#29697).
+pub(crate) fn paste_text_attributes(app: &mut PhotocraftApp, ctx: &Context) -> Result<(), String> {
+    let pasted = choose_type(app, ctx, PASTE_TEXT_ATTRIBUTES, true);
+    // The menu bar took the keyboard; typing goes on in the edit, also after a refusal.
+    crate::type_tool::focus_editor(ctx);
+    pasted
 }
 
 /// Paste Text Attributes from its key (#28244): what the right-click row does, and nothing while the clipboard holds

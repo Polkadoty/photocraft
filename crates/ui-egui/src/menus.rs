@@ -22,6 +22,8 @@ pub(crate) mod invoke;
 mod items;
 pub mod native_menu;
 pub mod parity;
+#[cfg(test)]
+mod plugin_manage_tests;
 pub mod plugin_ui;
 mod state;
 #[cfg(test)]
@@ -46,7 +48,7 @@ pub(crate) use items::{SHOW_ALL_ITEM, ShowAll, holdings, menu_tint, show_all_pat
 pub(crate) use items::{fresh_bar, model_id};
 #[cfg(test)]
 use state::translated_menu_label;
-pub(crate) use state::{can_run, is_enabled_after_transform};
+pub(crate) use state::{can_run, is_enabled_after_transform, nothing_to_save, own_file_moved_on};
 pub use state::{fade_label, is_enabled};
 pub(crate) use state::{remember_type_convert, retain_transform_modes, reveal_label, targeted_custom_shape_path};
 
@@ -199,7 +201,7 @@ fn refused(app: &PhotocraftApp) -> Vec<CommandRef> {
 }
 
 /// Top-level menus in Photoshop order.
-pub const TOP_MENUS: [&str; 10] = ["File", "Edit", "Image", "Layer", "Type", "Select", "Filter", "View", "Window", "Help"];
+pub const TOP_MENUS: [&str; 11] = ["File", "Edit", "Image", "Layer", "Type", "Select", "Filter", "View", "Plugins", "Window", "Help"];
 
 /// UI-level commands (handled by the shell rather than the engine): id, label, menu, shortcut.
 /// The table is the engine's ([`photocraft_engine::shell_commands::SHELL_COMMANDS`]), so the
@@ -230,6 +232,12 @@ mod rasterize_layers_label_tests;
 
 #[cfg(test)]
 mod altered_video_label_tests;
+
+#[cfg(test)]
+mod equalize_label_tests;
+
+#[cfg(test)]
+mod language_options_text_entries_tests;
 
 #[cfg(test)]
 mod layer_style_check_marks_tests;
