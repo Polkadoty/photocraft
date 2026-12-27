@@ -52,7 +52,19 @@ impl PassPointer {
 /// Applies the reports of one overlay pass. `refs` are the refs of the `EditPath`s the pass showed
 /// (`edit_paths`); a report names its path by key, and only a key of `refs` is applied.
 pub(crate) fn apply(app: &mut PhotocraftApp, output: &BezierOutput, refs: &[PathRef], tool: Tool, mods: Mods, pointer: PassPointer) {
-    if let Some(selection) = &output.select {
+    // The release of a copy drag reports the selection of the copy's anchors with the commit. The copy may not be made
+    // (dragged back to where it began, refused by the engine, the document changed meanwhile), and the selection must
+    // not name anchors that do not exist: the selection from before the release is kept to put back (see below). Only
+    // the pass that commits the drag is held back; the press of a segment drag selects in its own pass.
+    let commits = output.edit.events.iter().any(|event| matches!(event, EditEvent::Commit { .. }));
+    let copy = output
+        .change
+        .as_ref()
+        .filter(|change| commits && matches!(change, PathEdit::DuplicateSubpath { .. }))
+        .and_then(|change| known(change.path(), refs))
+        .filter(|r| *r != PathRef::Pen)
+        .map(|r| (r, app.ui.direct_selection.clone(), subpath_count(app, r)));
+    if let Some(selection) = output.select.as_ref() {
         select(app, selection);
     }
     if pointer.press.is_some() {
@@ -91,6 +103,16 @@ pub(crate) fn apply(app: &mut PhotocraftApp, output: &BezierOutput, refs: &[Path
     if commit && let Some(change) = &output.change {
         let pointer_move = app.ui.direct_selection.press_at.zip(pointer.release).map(|(press, release)| release - press);
         change_path(app, change, refs, tool, named_mods, dragged, Release { shift: mods.shift, pointer_move });
+    }
+    // The copy's selection stays only when the copy was made. While the live-shape question is open its Yes still runs
+    // the copy, so the selection stays then too. A running gesture stays as it is.
+    if let Some((r, selection, subpaths)) = copy
+        && subpath_count(app, r) <= subpaths
+        && crate::dialogs::live_shape_prompt::open_question(app).is_none()
+    {
+        let ds = &app.ui.direct_selection;
+        let (editing, editing_mods, editing_overlay, press_at) = (ds.editing.clone(), ds.editing_mods, ds.editing_overlay, ds.press_at);
+        app.ui.direct_selection = DirectSelection { editing, editing_mods, editing_overlay, press_at, ..selection };
     }
     if let Some(delete) = &output.delete
         && let Some(r) = known(delete.path, refs)
@@ -377,12 +399,17 @@ fn follow_opened_subpaths(app: &PhotocraftApp, path: PathRef, order: &mut [[usiz
     }
 }
 
-/// A Delete Anchor click on empty canvas hides the anchors of the selected saved path: its outline stays and it
-/// stays targeted (#12769).
+/// A Delete Anchor click on empty canvas hides the anchors of the selected saved path (#12769) or the active shape
+/// layer (#33484): its outline stays and it stays targeted.
 fn hide_anchors(app: &mut PhotocraftApp) {
     if let Some((index, _)) = crate::vector_ui::selected_saved_path_index(app) {
         let owner = Owner::current(app);
         app.ui.direct_selection = DirectSelection { target: Some(PathRef::Saved(index)), shown: Some(Vec::new()), owner, ..Default::default() };
+    } else if let Some(shape) = super::targeted_shape(app).filter(|(_, id)| !super::ignores(app, &PathRef::Layer(*id))) {
+        if app.canvas_tools.vector.drawn_shape == Some(shape) {
+            app.canvas_tools.vector.drawn_shape = None;
+        }
+        app.ui.direct_selection = DirectSelection::default();
     }
 }
 
@@ -465,6 +492,9 @@ fn select(app: &mut PhotocraftApp, selection: &PathSelection) {
     // Other anchors selected end a run of nudges (`nudge`), also when the first ones come back.
     if app.ui.direct_selection.target != target || app.ui.direct_selection.anchors != anchors {
         app.nudge_bundle.reset();
+    }
+    if let Some(PathRef::Layer(layer)) = target {
+        super::mark_shape_drawn(app, layer);
     }
     let ds = &mut app.ui.direct_selection;
     let editing = ds.editing.take();
@@ -549,7 +579,7 @@ struct Release {
 /// an arrow-key nudge (`Set`) keeps the command's own step name, or is Direct Selection's
 /// "Nudge Path" (`nudge`), and takes no ⇧ handle lock. With ⇧ held at the gesture's end
 /// (`release`) the Convert Point tool's drags take its handle lock (#12739); every other edit is
-/// committed as it came.
+/// committed as it came. On a position-locked shape the Convert Point tool's edits run no command (#33383).
 fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], tool: Tool, mods: Mods, dragged: bool, release: Release) {
     let Some(r) = known(change.path(), refs) else { return };
     if r == PathRef::Pen {
@@ -578,6 +608,14 @@ fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], too
     // handle reaches here as a `Set` with ⇧ held, and ⇧ there only picks the larger step
     // (craft-libs `NUDGE_FAR`). Locking that would cancel the nudge and still record a step.
     let lock = convert_tool && release.shift && dragged;
+    // A shape with only its own position lock keeps its path (#33383). A drag is told why; a click is refused silently.
+    if convert_tool && super::ignores(app, &r) {
+        let pulled = dragged && !matches!(change, PathEdit::Convert { out: None, .. });
+        if pulled && release.pointer_move.is_some_and(|by| moved(by.x, by.y)) {
+            crate::dialogs::alerts::alert(app, tl!("Could not use the Convert Point tool because the layer is locked."));
+        }
+        return;
+    }
     match change {
         PathEdit::MoveAnchors { anchors, by, .. } if moved(by.x, by.y) => {
             let mut params = json!({"anchors": ids(anchors), "move": [by.x, by.y]});
@@ -593,11 +631,13 @@ fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], too
             }
             command_ask(app, r, tool, "path.moveAnchors", params);
         }
-        // Direct Selection's ⌥ drag on a segment: a copy of the subpath moves, the source stays (#13211).
-        PathEdit::DuplicateSubpath { subpath, by, .. } if moved(by.x, by.y) => {
+        // An ⌥ drag on a segment (#13211), or on an anchor with Add Anchor Point (#33085) or Delete Anchor Point
+        // (#33470): a copy of the subpath moves, the source stays. The reference names the two steps differently.
+        PathEdit::DuplicateSubpath { subpath, by, grabbed, .. } if moved(by.x, by.y) => {
             let knots = super::path_of(app, &r).and_then(|path| path.subpaths.get(*subpath).map(|sub| sub.knots.len())).unwrap_or(0);
             let anchors: Vec<[usize; 2]> = (0..knots).map(|k| [*subpath, k]).collect();
-            command_ask(app, r, tool, "path.moveAnchors", json!({"anchors": anchors, "move": [by.x, by.y], "duplicate": true, "stepName": "Drag Path"}));
+            let step = if grabbed.is_some() { "Duplicate Paths" } else { "Drag Path" };
+            command_ask(app, r, tool, "path.moveAnchors", json!({"anchors": anchors, "move": [by.x, by.y], "duplicate": true, "stepName": step}));
         }
         PathEdit::MoveCurvature { anchors, by, .. } if moved(by.x, by.y) => {
             command(app, r, "path.moveAnchors", json!({"anchors": ids(anchors), "move": [by.x, by.y], "curvature": true}));
