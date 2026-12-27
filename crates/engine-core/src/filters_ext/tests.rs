@@ -155,9 +155,23 @@ fn new_filters_work_at_16_and_32_bit() {
             Ok(())
         })
         .unwrap();
-        // CMYK documents refuse De-Interlace (#28024, `deinterlace_modes_tests`).
-        for id in IDS.into_iter().filter(|id| mode != "cmyk" || *id != "filter.video.deInterlace") {
-            s.execute(id, test_params(id)).unwrap_or_else(|e| panic!("{id} at {depth}-bit {mode}: {e}"));
+        for id in IDS {
+            // Reduce Noise is refused in RGB 32-bit documents (#31762); reduce_noise_modes_tests covers it.
+            if id == "filter.noise.reduceNoise" && depth == 32 && mode == "rgb" {
+                continue;
+            }
+            // Refused in these documents (#30255 and the like); `filter_document_modes_tests` checks where.
+            let refused = match id {
+                "filter.stylize.extrude" => depth > 8,
+                "filter.other.hsbHsl" => mode != "rgb" || depth == 32,
+                "filter.render.lensFlare" | "filter.stylize.oilPaint" | "filter.video.ntscColors" => mode != "rgb",
+                // CMYK documents refuse De-Interlace (#28024, `deinterlace_modes_tests`).
+                "filter.video.deInterlace" => mode == "cmyk",
+                _ => false,
+            };
+            if !refused {
+                s.execute(id, test_params(id)).unwrap_or_else(|e| panic!("{id} at {depth}-bit {mode}: {e}"));
+            }
         }
     }
 }
