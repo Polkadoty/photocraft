@@ -103,22 +103,46 @@ impl ChannelView {
             && (doc.quick_mask.is_none() || self.quick_mask_hidden)
             && self.shown_layer_mask(doc).is_none()
     }
+    /// Target alpha channel `i` of `n` in a document with `colors` colour channels and show it alone, as a click on
+    /// its row does.
+    pub(super) fn target_alpha_alone(&mut self, i: usize, n: usize, colors: usize) {
+        self.target = ChannelTarget::Alpha(i);
+        self.all_inks = false;
+        self.selected_colors.clear();
+        self.adjustment_icon = None;
+        self.color_hidden = vec![true; colors];
+        self.alpha_visible = (0..n).map(|c| c == i).collect();
+    }
     /// Delete Channel removed alpha channel `i`: drop its eye and shift the later indices. A
-    /// deleted target leaves the composite with every colour channel shown.
-    pub(crate) fn remove_alpha(&mut self, i: usize) {
-        if i < self.alpha_visible.len() {
-            self.alpha_visible.remove(i);
+    /// deleted target leaves the composite with every colour channel shown, or, in a Multichannel
+    /// document, which has no composite, a channel that is left in `doc`, the document after the
+    /// deletion ([`channel_after_delete`]), shown if the deleted one was (#28413).
+    pub(crate) fn remove_alpha(&mut self, i: usize, doc: &Document) {
+        let shown = i < self.alpha_visible.len() && self.alpha_visible.remove(i);
+        let next = channel_after_delete(doc, i);
+        if let Some(n) = next
+            && shown
+            && [Some(self.target), self.before_quick_mask].contains(&Some(ChannelTarget::Alpha(i)))
+        {
+            self.set_alpha_visible(n, true);
         }
-        self.target = match self.target {
-            ChannelTarget::Alpha(t) if t == i => {
+        if doc.mode == ColorMode::Multichannel && doc.channels.iter().filter(|c| c.spot.is_some()).count() <= 1 {
+            // One ink is a single target, not every ink of several; alpha channels don't count.
+            self.all_inks = false;
+            self.all_inks_before_quick_mask = false;
+        }
+        self.target = match (self.target, next) {
+            // In Quick Mask the composite is the Quick Mask, which stays the target.
+            (ChannelTarget::Alpha(t), Some(n)) if t == i && doc.quick_mask.is_none() => ChannelTarget::Alpha(n),
+            (ChannelTarget::Alpha(t), _) if t == i => {
                 self.color_hidden.clear();
                 ChannelTarget::Composite
             }
-            ChannelTarget::Alpha(t) if t > i => ChannelTarget::Alpha(t - 1),
-            t => t,
+            (ChannelTarget::Alpha(t), _) if t > i => ChannelTarget::Alpha(t - 1),
+            (t, _) => t,
         };
         self.before_quick_mask = match self.before_quick_mask {
-            Some(ChannelTarget::Alpha(t)) if t == i => None,
+            Some(ChannelTarget::Alpha(t)) if t == i => next.map(ChannelTarget::Alpha),
             Some(ChannelTarget::Alpha(t)) if t > i => Some(ChannelTarget::Alpha(t - 1)),
             t => t,
         };
@@ -165,6 +189,17 @@ impl ChannelView {
         let v = self.layer_mask?;
         Some((crate::mask_view_cmds::viewed_mask(doc.layer(v.layer)?, v.filter)?, v.mode))
     }
+}
+
+/// The channel targeted after the targeted channel `i` was deleted from a Multichannel document,
+/// leaving `doc`: the ink that took its place, or the last ink, or with no ink left another
+/// channel. `None` in the other modes, which go back to their composite, and with nothing left.
+fn channel_after_delete(doc: &Document, i: usize) -> Option<usize> {
+    if doc.mode != ColorMode::Multichannel {
+        return None;
+    }
+    let inks = || (0..doc.channels.len()).filter(|c| doc.channels[*c].spot.is_some());
+    inks().find(|c| *c >= i).or_else(|| inks().next_back()).or_else(|| doc.channels.len().checked_sub(1).map(|last| i.min(last)))
 }
 
 pub use crate::state::QuickMaskOptions;
@@ -237,9 +272,10 @@ pub(super) fn touch(st: &mut DocState) {
 // Channel names and formats
 
 /// The mode used to label channel rows. Indexed documents expose one palette index
-/// channel even though their editable pixel surfaces are stored as RGB.
+/// channel even though their editable pixel surfaces are stored as RGB, and Bitmap
+/// documents one channel of their own even though they are stored as gray.
 pub fn display_mode(doc: &Document) -> ColorMode {
-    if doc.mode == ColorMode::Indexed { ColorMode::Indexed } else { doc.pixel_format().mode }
+    if matches!(doc.mode, ColorMode::Indexed | ColorMode::Bitmap) { doc.mode } else { doc.pixel_format().mode }
 }
 
 /// Colour channel names of a document mode (the rows under the composite).
@@ -249,6 +285,7 @@ pub fn color_names(mode: ColorMode) -> &'static [&'static str] {
         ColorMode::Lab => &["Lightness", "a", "b"],
         ColorMode::Grayscale => &["Gray"],
         ColorMode::Indexed => &["Index"],
+        ColorMode::Bitmap => &["Bitmap"],
         _ => &["Red", "Green", "Blue"],
     }
 }
@@ -260,6 +297,7 @@ pub fn composite_name(mode: ColorMode) -> &'static str {
         ColorMode::Lab => "Lab",
         ColorMode::Grayscale => "Gray",
         ColorMode::Indexed => "Index",
+        ColorMode::Bitmap => "Bitmap",
         _ => "RGB",
     }
 }
@@ -290,6 +328,8 @@ pub(crate) enum RedoView {
     DeleteAlpha(usize),
     /// Channel Order: [`ChannelView::move_alpha`].
     MoveAlpha { from: usize, to: usize, n: usize },
+    /// New Channel: the channel it made at this index is targeted and shown alone (#29057).
+    TargetAlpha(usize),
     /// Enter Quick Mask in Multichannel: a targeted ink is saved and the Quick Mask targeted.
     EnterQuickMask,
     /// Exit Quick Mask in Multichannel: the saved ink is targeted again.
@@ -305,8 +345,9 @@ pub(crate) enum RedoView {
 impl RedoView {
     fn apply(&self, v: &mut ChannelView, doc: &Document) {
         match *self {
-            Self::DeleteAlpha(i) => v.remove_alpha(i),
+            Self::DeleteAlpha(i) => v.remove_alpha(i, doc),
             Self::MoveAlpha { from, to, n } => v.move_alpha(from, to, n),
+            Self::TargetAlpha(i) => v.target_alpha_alone(i, doc.channels.len(), color_count(doc)),
             Self::EnterQuickMask => {
                 let ink = doc.mode == ColorMode::Multichannel && matches!(v.target, ChannelTarget::Alpha(_));
                 v.before_quick_mask = ink.then_some(v.target);
